@@ -20,6 +20,7 @@ It was built for client automation work where speed matters, but production safe
   - optional n8n deployment
 - Produces full run artifacts for audit and debugging.
 - Includes a local operator dashboard for queue status, run reports, workflow JSON previews, manual scans, and failed-run retries.
+- Exposes a local backend API for health checks, config inspection, document queueing, artifact browsing, and run exports.
 - Creates n8n workflows as inactive drafts by default.
 - Avoids hardcoded credentials and blocks obvious secret-like values in generated node parameters.
 
@@ -137,6 +138,7 @@ Provider fallback order is configured in code so the pipeline can still produce 
 - `outbox/` - generated workflow JSON
 - `reports/` - readable run reports
 - `logs/` - watcher logs
+- `exports/` - zipped run bundles created by the dashboard API
 
 These folders are ignored by git because they can contain client-specific documents and run artifacts.
 
@@ -147,13 +149,39 @@ The dashboard is a zero-database local web UI backed by the same runtime folders
 It provides:
 
 - queue and artifact counts
+- backend health checks
 - recent completed, failed, and processing runs
 - generated report viewer
 - generated n8n workflow JSON viewer
+- run artifact and event listing
+- zipped run export downloads
 - one-click `agent.py once` execution
 - failed-run retry by copying the original source document back into `inbox/`
 
 By default it runs on `http://localhost:8788`.
+
+## Local Backend API
+
+The dashboard server exposes a small JSON API for operators and future agents:
+
+- `GET /api/health` - runtime folders, Codex availability, deployment mode, and queue counts
+- `GET /api/config` - sanitized runtime config
+- `GET /api/status` - queue counts, recent runs, and latest logs
+- `GET /api/artifacts?run_id=...` - files and event stream for a run
+- `GET /api/artifact?run_id=...&key=...` - download a specific artifact
+- `GET /api/export?run_id=...` - download a zipped run bundle
+- `POST /api/queue` - add a document to `inbox/` from JSON
+- `POST /api/run-once` - start a one-shot agent scan
+- `POST /api/retry` - requeue the source document from a failed run
+
+Example queue request:
+
+```powershell
+Invoke-RestMethod -Method Post -Uri http://localhost:8788/api/queue -ContentType application/json -Body (@{
+  filename = "client-trd.md"
+  content = "# Client TRD`nBuild an n8n workflow..."
+} | ConvertTo-Json)
+```
 
 ## Example TRD
 
@@ -173,4 +201,4 @@ It tests lead intake, data normalization, priority scoring, CRM payloads, Slack 
 
 ## Status
 
-This is an operator-focused project rather than a packaged SaaS. The current implementation favors clear local files, auditable run folders, a lightweight local dashboard, and n8n compatibility over a database-backed control plane.
+This is an operator-focused project rather than a packaged SaaS. The current implementation favors clear local files, auditable run folders, a lightweight local dashboard, and a local backend control plane over heavyweight infrastructure.

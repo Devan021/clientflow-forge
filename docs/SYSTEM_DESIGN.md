@@ -17,6 +17,7 @@ Output:
 - full run archive in `completed`
 - inactive draft workflow deployed to n8n when deployment is enabled
 - local operator visibility through the dashboard on port `8788`
+- local backend API for queueing, health, artifacts, retries, and run exports
 
 ## Orchestration
 
@@ -33,7 +34,9 @@ flowchart LR
   F -- loop exhausted --> I[Safe Fallback Builder]
   I --> G
   G --> J[Reports + Run Archive]
-  J --> K[Operator Dashboard]
+  J --> K[Run Manifest + Events]
+  K --> L[Backend API]
+  L --> M[Operator Dashboard]
 ```
 
 ## Agent Roles
@@ -123,6 +126,16 @@ Runs locally in Python.
 - Retries failed runs by moving the original source document back into the inbox.
 - Keeps the dashboard optional so the watcher and agent pipeline do not depend on a web process.
 
+### Backend Control Plane
+
+Runs in the same local dashboard process.
+
+- Exposes health, sanitized config, run status, artifact, export, queue, run-once, and retry endpoints.
+- Lets another local agent or script queue work without writing files by hand.
+- Builds zip exports for individual runs under `exports/`.
+- Reads `run-manifest.json` and `events.jsonl` when available, while remaining compatible with older run folders.
+- Avoids a database so the runtime stays portable and easy to inspect.
+
 ## Safety Model
 
 - AI-generated workflows are drafts.
@@ -157,6 +170,8 @@ Fallback order is:
 
 Each run has:
 
+- `run-manifest.json`
+- `events.jsonl`
 - `extracted.txt`
 - `brief.json`
 - `stages/01-requirements-*`
@@ -167,11 +182,12 @@ Each run has:
 - `deployment.json`
 - report in `reports`
 - generated workflow in `outbox`
+- optional zipped export in `exports`
 
 ## Operational Notes
 
 - Codex CLI is the default provider.
 - The watcher can run manually or be installed as a Windows login task.
-- The dashboard can run alongside the watcher for local monitoring and manual retries.
+- The dashboard can run alongside the watcher for local monitoring, API queueing, artifact browsing, exports, and manual retries.
 - n8n deployment is optional and controlled by `deploy_to_n8n`.
 - Generated run artifacts are ignored by git because they may contain client data.

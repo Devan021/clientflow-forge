@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
+import mimetypes
+import os
 import subprocess
 import sys
 import urllib.parse
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from shutil import which
 from typing import Any
 
 if __package__ in {None, ""}:
@@ -21,6 +26,7 @@ RUN_DIRS = {
     "completed": agent.COMPLETED,
     "failed": agent.FAILED,
 }
+RUNTIME_DIRS = [agent.INBOX, agent.PROCESSING, agent.COMPLETED, agent.FAILED, agent.OUTBOX, agent.REPORTS, agent.LOGS, agent.EXPORTS]
 
 
 def read_json(path: Path) -> dict[str, Any]:
@@ -38,8 +44,30 @@ def latest_log_lines(limit: int = 80) -> list[str]:
     return lines[-limit:]
 
 
+def sanitize_config(config: dict[str, Any]) -> dict[str, Any]:
+    safe = dict(config)
+    if safe.get("bridge_dir"):
+        safe["bridge_dir"] = "configured"
+    safe["n8n_api_key"] = "set" if bool(os.environ.get("N8N_API_KEY")) else "not set"
+    return safe
+
+
+def read_events(run_dir: Path, limit: int = 80) -> list[dict[str, Any]]:
+    path = run_dir / "events.jsonl"
+    if not path.exists():
+        return []
+    events = []
+    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines()[-limit:]:
+        try:
+            events.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return events
+
+
 def run_summary(run_dir: Path, state: str) -> dict[str, Any]:
     config = agent.load_config()
+    manifest = read_json(run_dir / "run-manifest.json")
     report_path = agent.REPORTS / f"{run_dir.name}.report.md"
     deployment_path = run_dir / "deployment.json"
     error_path = run_dir / "error.txt"
@@ -70,24 +98,28 @@ def run_summary(run_dir: Path, state: str) -> dict[str, Any]:
     ]
     return {
         "id": run_dir.name,
-        "state": state,
+        "state": manifest.get("state", state),
         "updated": run_dir.stat().st_mtime,
+        "created_at": manifest.get("created_at", ""),
+        "updated_at": manifest.get("updated_at", ""),
+        "last_event": manifest.get("last_event", ""),
         "source_files": source_files,
-        "client": brief.get("client_name", ""),
-        "workflow_name": workflow_name or "",
-        "provider": provider,
-        "n8n_id": deployment.get("id", ""),
-        "active": deployment.get("active", False),
+        "client": manifest.get("client_name") or brief.get("client_name", ""),
+        "workflow_name": manifest.get("workflow_name") or workflow_name or "",
+        "provider": manifest.get("provider") or provider,
+        "n8n_id": manifest.get("deployment_id") or deployment.get("id", ""),
+        "active": manifest.get("active", deployment.get("active", False)),
         "stage_count": len(stage_files),
         "stages": stage_files,
         "has_report": report_path.exists(),
         "has_workflow": (agent.OUTBOX / f"{run_dir.name}.workflow.json").exists(),
-        "error": error_path.read_text(encoding="utf-8", errors="ignore") if error_path.exists() else "",
+        "error": manifest.get("error") or (error_path.read_text(encoding="utf-8", errors="ignore") if error_path.exists() else ""),
+        "manifest": manifest,
     }
 
 
 def collect_status() -> dict[str, Any]:
-    for folder in [agent.INBOX, agent.PROCESSING, agent.COMPLETED, agent.FAILED, agent.OUTBOX, agent.REPORTS, agent.LOGS]:
+    for folder in RUNTIME_DIRS:
         folder.mkdir(parents=True, exist_ok=True)
     runs: list[dict[str, Any]] = []
     for state, folder in RUN_DIRS.items():
@@ -113,6 +145,22 @@ def collect_status() -> dict[str, Any]:
     }
 
 
+def health_status() -> dict[str, Any]:
+    config = agent.load_config()
+    codex_command = os.environ.get("N8N_AGENT_CODEX_COMMAND", config.get("codex_command", "codex"))
+    return {
+        "ok": True,
+        "root": str(ROOT),
+        "config_path": str(agent.CONFIG_PATH),
+        "runtime_dirs": {folder.name: folder.exists() for folder in RUNTIME_DIRS},
+        "codex_command": codex_command,
+        "codex_available": which(codex_command) is not None,
+        "n8n_api_key": bool(os.environ.get("N8N_API_KEY")),
+        "deploy_to_n8n": bool(config.get("deploy_to_n8n", False)),
+        "counts": collect_status()["counts"],
+    }
+
+
 def safe_run_dir(run_id: str) -> tuple[str, Path] | None:
     clean = Path(run_id).name
     for state, folder in RUN_DIRS.items():
@@ -120,6 +168,85 @@ def safe_run_dir(run_id: str) -> tuple[str, Path] | None:
         if candidate.exists() and candidate.is_dir():
             return state, candidate
     return None
+
+
+def run_artifacts(run_id: str) -> dict[str, Any]:
+    found = safe_run_dir(run_id)
+    if not found:
+        return {"ok": False, "error": "run not found"}
+    state, run_dir = found
+    artifacts: list[dict[str, Any]] = []
+    for item in sorted(run_dir.rglob("*")):
+        if item.is_file():
+            rel = item.relative_to(run_dir).as_posix()
+            artifacts.append({"key": f"run/{rel}", "name": rel, "group": "run", "size": item.stat().st_size})
+    report = agent.REPORTS / f"{run_dir.name}.report.md"
+    if report.exists():
+        artifacts.append({"key": "report", "name": report.name, "group": "reports", "size": report.stat().st_size})
+    workflow = agent.OUTBOX / f"{run_dir.name}.workflow.json"
+    if workflow.exists():
+        artifacts.append({"key": "workflow", "name": workflow.name, "group": "outbox", "size": workflow.stat().st_size})
+    return {"ok": True, "run_id": run_dir.name, "state": state, "artifacts": artifacts, "events": read_events(run_dir)}
+
+
+def resolve_artifact(run_id: str, key: str) -> Path | None:
+    found = safe_run_dir(run_id)
+    if not found:
+        return None
+    _, run_dir = found
+    if key == "report":
+        candidate = agent.REPORTS / f"{run_dir.name}.report.md"
+    elif key == "workflow":
+        candidate = agent.OUTBOX / f"{run_dir.name}.workflow.json"
+    elif key.startswith("run/"):
+        relative = Path(key.removeprefix("run/"))
+        if relative.is_absolute() or ".." in relative.parts:
+            return None
+        candidate = run_dir / relative
+    else:
+        return None
+    if candidate.exists() and candidate.is_file():
+        return candidate
+    return None
+
+
+def export_run(run_id: str) -> dict[str, Any]:
+    artifacts = run_artifacts(run_id)
+    if not artifacts.get("ok"):
+        return artifacts
+    agent.EXPORTS.mkdir(parents=True, exist_ok=True)
+    clean = Path(run_id).name
+    archive = agent.EXPORTS / f"{clean}.zip"
+    with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for artifact in artifacts["artifacts"]:
+            path = resolve_artifact(clean, artifact["key"])
+            if path:
+                zf.write(path, arcname=f"{clean}/{artifact['group']}/{artifact['name']}")
+    return {"ok": True, "run_id": clean, "archive": archive.name, "size": archive.stat().st_size}
+
+
+def queue_document(payload: dict[str, Any]) -> dict[str, Any]:
+    config = agent.load_config()
+    filename = Path(str(payload.get("filename", "client-brief.md"))).name
+    suffix = Path(filename).suffix.lower()
+    if suffix not in config.get("allowed_extensions", []):
+        return {"ok": False, "error": f"unsupported file type: {suffix}"}
+    if payload.get("content_base64"):
+        data = base64.b64decode(str(payload["content_base64"]))
+    else:
+        data = str(payload.get("content", "")).encode("utf-8")
+    if not data:
+        return {"ok": False, "error": "empty document content"}
+    agent.INBOX.mkdir(parents=True, exist_ok=True)
+    destination = agent.INBOX / filename
+    stem = destination.stem
+    counter = 2
+    while destination.exists():
+        destination = agent.INBOX / f"{stem}-{counter}{suffix}"
+        counter += 1
+    destination.write_bytes(data)
+    agent.log(f"dashboard queued {destination.name}")
+    return {"ok": True, "queued": destination.name, "size": len(data)}
 
 
 def retry_failed_run(run_id: str) -> dict[str, Any]:
@@ -164,8 +291,19 @@ def text_response(handler: BaseHTTPRequestHandler, status: int, body: str, conte
     handler.wfile.write(data)
 
 
+def file_response(handler: BaseHTTPRequestHandler, path: Path) -> None:
+    content_type = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+    data = path.read_bytes()
+    handler.send_response(200)
+    handler.send_header("Content-Type", content_type)
+    handler.send_header("Content-Length", str(len(data)))
+    handler.send_header("Content-Disposition", f'attachment; filename="{path.name}"')
+    handler.end_headers()
+    handler.wfile.write(data)
+
+
 class DashboardHandler(BaseHTTPRequestHandler):
-    server_version = "ClientFlowForgeDashboard/0.2"
+    server_version = "ClientFlowForgeDashboard/0.3"
 
     def log_message(self, fmt: str, *args: object) -> None:
         agent.log(f"dashboard {self.address_string()} - {fmt % args}")
@@ -178,6 +316,30 @@ class DashboardHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == "/api/status":
             json_response(self, 200, collect_status())
+            return
+        if parsed.path == "/api/health":
+            json_response(self, 200, health_status())
+            return
+        if parsed.path == "/api/config":
+            json_response(self, 200, sanitize_config(agent.load_config()))
+            return
+        if parsed.path == "/api/artifacts":
+            json_response(self, 200, run_artifacts(query.get("run_id", [""])[0]))
+            return
+        if parsed.path == "/api/artifact":
+            artifact = resolve_artifact(query.get("run_id", [""])[0], query.get("key", [""])[0])
+            if not artifact:
+                json_response(self, 404, {"error": "artifact not found"})
+                return
+            file_response(self, artifact)
+            return
+        if parsed.path == "/api/export":
+            result = export_run(query.get("run_id", [""])[0])
+            if not result.get("ok"):
+                json_response(self, 404, result)
+                return
+            archive = agent.EXPORTS / result["archive"]
+            file_response(self, archive)
             return
         if parsed.path == "/api/report":
             run_id = query.get("run_id", [""])[0]
@@ -212,6 +374,9 @@ class DashboardHandler(BaseHTTPRequestHandler):
                 body = {}
         if parsed.path == "/api/run-once":
             json_response(self, 200, start_agent_once())
+            return
+        if parsed.path == "/api/queue":
+            json_response(self, 200, queue_document(body))
             return
         if parsed.path == "/api/retry":
             json_response(self, 200, retry_failed_run(str(body.get("run_id", ""))))
@@ -283,6 +448,16 @@ DASHBOARD_HTML = r"""<!doctype html>
     </section>
     <section class="layout">
       <div class="panel">
+        <h2>Backend Health</h2>
+        <pre id="health">Loading.</pre>
+      </div>
+      <div class="panel">
+        <h2>Artifacts</h2>
+        <pre id="artifacts">Select a run.</pre>
+      </div>
+    </section>
+    <section class="layout">
+      <div class="panel">
         <h2>Runs</h2>
         <table>
           <thead><tr><th>Status</th><th>Run</th><th>Workflow</th><th>Provider</th><th>n8n</th><th></th></tr></thead>
@@ -315,18 +490,28 @@ DASHBOARD_HTML = r"""<!doctype html>
     }
     async function refresh() {
       state = await api("/api/status");
+      const health = await api("/api/health");
       document.getElementById("root").textContent = state.root || "";
       document.getElementById("counts").innerHTML = Object.entries(state.counts || {}).map(([key, value]) => `<div class="panel"><div class="muted">${esc(key)}</div><div class="metric">${esc(value)}</div></div>`).join("");
+      document.getElementById("health").textContent = JSON.stringify({
+        ok: health.ok,
+        codex_available: health.codex_available,
+        deploy_to_n8n: health.deploy_to_n8n,
+        n8n_api_key: health.n8n_api_key,
+        config_path: health.config_path
+      }, null, 2);
       document.getElementById("runs").innerHTML = (state.runs || []).map(run => `
         <tr>
           <td><span class="${esc(run.state)}">${esc(run.state)}</span></td>
-          <td><code>${esc(run.id)}</code><div class="muted">${esc((run.source_files || []).join(", "))}</div></td>
+          <td><code>${esc(run.id)}</code><div class="muted">${esc(run.last_event || (run.source_files || []).join(", "))}</div></td>
           <td>${esc(run.workflow_name || run.client || "")}</td>
           <td>${esc(run.provider || "")}</td>
           <td>${run.n8n_id ? `<span class="pill">${esc(run.n8n_id)}</span>` : ""}</td>
           <td>
+            <button onclick="showArtifacts('${esc(run.id)}')">Artifacts</button>
             ${run.has_report ? `<button onclick="showReport('${esc(run.id)}')">Report</button>` : ""}
             ${run.has_workflow ? `<button onclick="showWorkflow('${esc(run.id)}')">JSON</button>` : ""}
+            <a class="button" href="/api/export?run_id=${encodeURIComponent(run.id)}">Export</a>
             ${run.state === "failed" ? `<button onclick="retryRun('${esc(run.id)}')">Retry</button>` : ""}
           </td>
         </tr>`).join("");
@@ -338,6 +523,10 @@ DASHBOARD_HTML = r"""<!doctype html>
     async function showWorkflow(runId) {
       const value = await api("/api/workflow?run_id=" + encodeURIComponent(runId));
       document.getElementById("workflow").textContent = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+    }
+    async function showArtifacts(runId) {
+      const value = await api("/api/artifacts?run_id=" + encodeURIComponent(runId));
+      document.getElementById("artifacts").textContent = JSON.stringify(value, null, 2);
     }
     async function retryRun(runId) {
       await api("/api/retry", { method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({ run_id: runId }) });

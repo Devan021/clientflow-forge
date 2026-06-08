@@ -34,6 +34,7 @@ FAILED = ROOT / "failed"
 OUTBOX = ROOT / "outbox"
 LOGS = ROOT / "logs"
 REPORTS = ROOT / "reports"
+EXPORTS = ROOT / "exports"
 
 NODE_TYPE_ALIASES = {
     "manualtrigger": "n8n-nodes-base.manualTrigger",
@@ -48,6 +49,11 @@ NODE_TYPE_ALIASES = {
     "hubspot": "n8n-nodes-base.hubspot",
     "stickynote": "n8n-nodes-base.stickyNote",
 }
+
+
+def ensure_runtime_dirs() -> None:
+    for folder in [INBOX, PROCESSING, COMPLETED, FAILED, OUTBOX, LOGS, REPORTS, EXPORTS]:
+        folder.mkdir(parents=True, exist_ok=True)
 
 
 def now_stamp() -> str:
@@ -65,6 +71,34 @@ def log(message: str) -> None:
     print(line, flush=True)
     with (LOGS / "agent.log").open("a", encoding="utf-8") as f:
         f.write(line + "\n")
+
+
+def iso_now() -> str:
+    return dt.datetime.now().isoformat(timespec="seconds")
+
+
+def write_manifest(run_dir: Path, state: str, updates: dict[str, Any] | None = None) -> None:
+    manifest_path = run_dir / "run-manifest.json"
+    manifest = {}
+    if manifest_path.exists():
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            manifest = {}
+    manifest.setdefault("run_id", run_dir.name)
+    manifest.setdefault("created_at", iso_now())
+    manifest["state"] = state
+    manifest["updated_at"] = iso_now()
+    if updates:
+        manifest.update(updates)
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+
+def append_run_event(run_dir: Path, event: str, details: dict[str, Any] | None = None) -> None:
+    events_path = run_dir / "events.jsonl"
+    payload = {"at": iso_now(), "event": event, "details": details or {}}
+    with events_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(payload) + "\n")
 
 
 def slugify(value: str) -> str:
@@ -832,6 +866,7 @@ def generate_with_provider(config: dict[str, Any], prompt: str, run_dir: Path) -
 
 
 def process_file(path: Path) -> None:
+    ensure_runtime_dirs()
     config = load_config()
     if path.name.startswith("."):
         return
@@ -844,34 +879,65 @@ def process_file(path: Path) -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
     working_file = run_dir / path.name
     shutil.move(str(path), str(working_file))
+    write_manifest(
+        run_dir,
+        "processing",
+        {
+            "source_file": working_file.name,
+            "source_extension": working_file.suffix.lower(),
+            "source_size": working_file.stat().st_size,
+            "started_at": iso_now(),
+            "last_event": "queued",
+        },
+    )
+    append_run_event(run_dir, "queued", {"source_file": working_file.name})
     log(f"Processing {working_file.name} as run {run_id}")
 
     try:
+        append_run_event(run_dir, "extracting")
         text = extract_text(working_file, config)
         brief = heuristic_brief(text, working_file.name)
         (run_dir / "extracted.txt").write_text(text, encoding="utf-8")
         (run_dir / "brief.json").write_text(json.dumps(brief, indent=2), encoding="utf-8")
+        write_manifest(
+            run_dir,
+            "processing",
+            {
+                "client_name": brief.get("client_name"),
+                "detected_apps": brief.get("detected_apps", []),
+                "text_chars": len(text),
+                "last_event": "extracted",
+            },
+        )
 
         requirements: dict[str, Any] = {}
         architecture: dict[str, Any] = {}
         try:
+            append_run_event(run_dir, "orchestrating")
             provider, result, findings, requirements, architecture = multi_agent_orchestrate(config, run_dir, brief, text)
+            append_run_event(run_dir, "orchestrated", {"provider": provider, "findings": len(findings)})
         except Exception as exc:
             (run_dir / "orchestrator-error.txt").write_text(str(exc), encoding="utf-8")
             result = build_fallback_workflow(config, brief)
             normalize_workflow(result, config)
             findings = [f"Multi-agent orchestrator failed: {exc}"]
             provider = "orchestrator-safe-fallback"
+            append_run_event(run_dir, "orchestrator_fallback", {"error": str(exc)})
 
         workflow = normalize_workflow(result, config)
         workflow_path = OUTBOX / f"{run_id}.workflow.json"
         report_path = REPORTS / f"{run_id}.report.md"
+        OUTBOX.mkdir(parents=True, exist_ok=True)
+        REPORTS.mkdir(parents=True, exist_ok=True)
         workflow_path.write_text(json.dumps(workflow, indent=2), encoding="utf-8")
+        append_run_event(run_dir, "workflow_saved", {"workflow": workflow_path.name})
 
         deployment = None
         if config.get("deploy_to_n8n", True):
+            append_run_event(run_dir, "deploying")
             deployment = deploy_workflow(config, workflow)
             (run_dir / "deployment.json").write_text(json.dumps(deployment, indent=2), encoding="utf-8")
+            append_run_event(run_dir, "deployed", {"n8n_id": deployment.get("id")})
 
         report = [
             f"# n8n Agent Run: {run_id}",
@@ -896,15 +962,35 @@ def process_file(path: Path) -> None:
             "\n".join(f"- {finding}" for finding in findings) if findings else "- No blocking findings.",
         ]
         report_path.write_text("\n".join(report), encoding="utf-8")
+        write_manifest(
+            run_dir,
+            "completed",
+            {
+                "completed_at": iso_now(),
+                "provider": provider,
+                "workflow_name": workflow.get("name"),
+                "workflow_path": str(workflow_path.relative_to(ROOT)),
+                "report_path": str(report_path.relative_to(ROOT)),
+                "deployment_id": deployment.get("id") if deployment else "",
+                "deployed": bool(deployment),
+                "active": False,
+                "security_findings": findings,
+                "last_event": "completed",
+            },
+        )
+        append_run_event(run_dir, "completed")
         shutil.move(str(run_dir), str(COMPLETED / run_id))
         log(f"Completed {run_id}; workflow saved to {workflow_path.name}")
     except Exception as exc:
         (run_dir / "error.txt").write_text(str(exc), encoding="utf-8")
+        write_manifest(run_dir, "failed", {"failed_at": iso_now(), "error": str(exc), "last_event": "failed"})
+        append_run_event(run_dir, "failed", {"error": str(exc)})
         shutil.move(str(run_dir), str(FAILED / run_id))
         log(f"Failed {run_id}: {exc}")
 
 
 def scan_once() -> None:
+    ensure_runtime_dirs()
     for path in sorted(INBOX.iterdir()):
         if path.is_file():
             process_file(path)
@@ -912,8 +998,7 @@ def scan_once() -> None:
 
 def watch() -> None:
     config = load_config()
-    for folder in [INBOX, PROCESSING, COMPLETED, FAILED, OUTBOX, LOGS, REPORTS]:
-        folder.mkdir(parents=True, exist_ok=True)
+    ensure_runtime_dirs()
     log(f"Watcher started. Drop files into {INBOX}")
     while True:
         scan_once()
