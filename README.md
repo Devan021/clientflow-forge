@@ -19,6 +19,7 @@ It was built for client automation work where speed matters, but production safe
   - workflow repair loop
   - optional n8n deployment
 - Produces full run artifacts for audit and debugging.
+- Includes a local operator dashboard for queue status, run reports, workflow JSON previews, manual scans, and failed-run retries.
 - Creates n8n workflows as inactive drafts by default.
 - Avoids hardcoded credentials and blocks obvious secret-like values in generated node parameters.
 
@@ -99,6 +100,20 @@ Drop files into:
 inbox/
 ```
 
+Open the local operator dashboard:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\start-dashboard.ps1
+```
+
+Then visit:
+
+```text
+http://localhost:8788
+```
+
+The dashboard shows queue counts, recent runs, logs, generated reports, workflow JSON, manual scan control, and retry actions for failed runs.
+
 ## Codex, OpenAI, and Local Models
 
 The default provider is the Codex CLI:
@@ -125,6 +140,21 @@ Provider fallback order is configured in code so the pipeline can still produce 
 
 These folders are ignored by git because they can contain client-specific documents and run artifacts.
 
+## Operator Dashboard
+
+The dashboard is a zero-database local web UI backed by the same runtime folders as the watcher. It is intentionally lightweight so the automation can keep running even if the UI is closed.
+
+It provides:
+
+- queue and artifact counts
+- recent completed, failed, and processing runs
+- generated report viewer
+- generated n8n workflow JSON viewer
+- one-click `agent.py once` execution
+- failed-run retry by copying the original source document back into `inbox/`
+
+By default it runs on `http://localhost:8788`.
+
 ## Example TRD
 
 An example dental clinic automation brief is included here:
@@ -143,4 +173,4 @@ It tests lead intake, data normalization, priority scoring, CRM payloads, Slack 
 
 ## Status
 
-This is an operator-focused project rather than a packaged SaaS. The current implementation favors clear local files, auditable run folders, and n8n compatibility over a database or web UI.
+This is an operator-focused project rather than a packaged SaaS. The current implementation favors clear local files, auditable run folders, a lightweight local dashboard, and n8n compatibility over a database-backed control plane.

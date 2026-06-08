@@ -16,6 +16,7 @@ Output:
 - audit report in `reports`
 - full run archive in `completed`
 - inactive draft workflow deployed to n8n when deployment is enabled
+- local operator visibility through the dashboard on port `8788`
 
 ## Orchestration
 
@@ -32,6 +33,7 @@ flowchart LR
   F -- loop exhausted --> I[Safe Fallback Builder]
   I --> G
   G --> J[Reports + Run Archive]
+  J --> K[Operator Dashboard]
 ```
 
 ## Agent Roles
@@ -111,6 +113,16 @@ Runs locally in Python.
 - Posts the workflow to the configured n8n REST API.
 - Does not activate workflows.
 
+### Operator Dashboard
+
+Runs locally in Python.
+
+- Serves a lightweight web console on `http://localhost:8788`.
+- Reads queue counts, run folders, reports, workflow JSON, and logs directly from disk.
+- Starts a one-shot scan without requiring a separate terminal.
+- Retries failed runs by moving the original source document back into the inbox.
+- Keeps the dashboard optional so the watcher and agent pipeline do not depend on a web process.
+
 ## Safety Model
 
 - AI-generated workflows are drafts.
@@ -160,5 +172,6 @@ Each run has:
 
 - Codex CLI is the default provider.
 - The watcher can run manually or be installed as a Windows login task.
+- The dashboard can run alongside the watcher for local monitoring and manual retries.
 - n8n deployment is optional and controlled by `deploy_to_n8n`.
 - Generated run artifacts are ignored by git because they may contain client data.
