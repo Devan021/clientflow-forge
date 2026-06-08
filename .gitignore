@@ -1,0 +1,30 @@
+# Runtime state
+inbox/*
+processing/*
+completed/*
+failed/*
+outbox/*
+reports/*
+logs/*
+
+!.gitkeep
+
+# Local configuration
+config/agent-config.json
+.env
+.env.*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS/editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Generated documents
+*.pdf

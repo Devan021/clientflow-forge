@@ -1,0 +1,164 @@
+# ClientFlow Forge - System Design
+
+## Goal
+
+Turn a client JD/TRD dropped into a local folder into a useful inactive n8n workflow draft without manual intervention.
+
+Input folder:
+
+```text
+inbox/
+```
+
+Output:
+
+- n8n workflow JSON in `outbox`
+- audit report in `reports`
+- full run archive in `completed`
+- inactive draft workflow deployed to n8n when deployment is enabled
+
+## Orchestration
+
+```mermaid
+flowchart LR
+  A[Folder Watcher] --> B[Intake Agent]
+  B --> C[Requirements Analyst Agent]
+  C --> D[n8n Solution Architect Agent]
+  D --> E[n8n Workflow Creation Agent]
+  E --> F[Validator + Security Reviewer]
+  F -- pass --> G[Deployment Agent]
+  F -- fail --> H[Workflow Debugging Agent]
+  H --> F
+  F -- loop exhausted --> I[Safe Fallback Builder]
+  I --> G
+  G --> J[Reports + Run Archive]
+```
+
+## Agent Roles
+
+### Intake Agent
+
+Runs locally in Python.
+
+- Watches the inbox folder.
+- Moves each file into a unique processing run folder.
+- Extracts text from `.md`, `.txt`, `.json`, `.csv`, `.docx`, and `.pdf`.
+- Creates a quick heuristic brief for app hints, trigger hints, and likely actions.
+
+### Requirements Analyst Agent
+
+Runs through Codex CLI by default.
+
+- Reads the full extracted client document.
+- Produces implementation-ready requirements.
+- Identifies systems, data fields, decision rules, credentials, assumptions, edge cases, and acceptance tests.
+
+### n8n Solution Architect Agent
+
+Runs through Codex CLI by default.
+
+- Turns requirements into an n8n node plan.
+- Separates draft-safe placeholders from production credentialed actions.
+- Defines manual test plan, production cutover plan, and security controls.
+
+### n8n Workflow Creation Agent
+
+Runs through Codex CLI by default.
+
+- Produces n8n REST API workflow JSON.
+- Uses canonical node types.
+- Keeps workflows inactive.
+- Uses Manual Trigger and Set placeholders when credentials are not mapped.
+
+### Validator + Security Reviewer
+
+Runs locally in Python.
+
+- Verifies workflow JSON shape.
+- Normalizes known n8n node type aliases.
+- Ensures node names and IDs are unique.
+- Ensures connections use n8n `main` output schema.
+- Ensures connection sources and targets match node names.
+- Blocks `active: true`.
+- Checks node parameters for obvious secret-like content.
+
+### Workflow Debugging Agent
+
+Runs through Codex CLI by default.
+
+- Receives validator findings and the previous workflow.
+- Repairs the JSON.
+- Loops back to validation.
+- Loop count is controlled by `max_agent_loops`.
+
+### Safe Fallback Builder
+
+Runs locally in Python.
+
+- Used only when the agent loop fails.
+- Creates a conservative inactive draft workflow with:
+  - Manual Trigger
+  - captured automation brief
+  - high-priority branch
+  - Slack payload placeholder
+  - CRM/email payload placeholder
+
+### Deployment Agent
+
+Runs locally in Python.
+
+- Loads the n8n API key from `N8N_API_KEY`, or from an optional local bridge script when configured.
+- Posts the workflow to the configured n8n REST API.
+- Does not activate workflows.
+
+## Safety Model
+
+- AI-generated workflows are drafts.
+- The create payload omits `active`, so n8n creates inactive workflows.
+- Activation remains manual unless `activate_workflows` is intentionally changed later.
+- No real secrets are inserted into generated workflow nodes.
+- Unknown credentials become report items and placeholders.
+- Test workflows are archived locally with full prompts and outputs for review.
+
+## Provider Order
+
+Configured in:
+
+```text
+config/agent-config.json
+```
+
+Default:
+
+```json
+"default_llm_provider": "codex"
+```
+
+Fallback order is:
+
+1. configured provider
+2. OpenAI API if `OPENAI_API_KEY` is set
+3. local Ollama
+4. Codex if not already attempted
+
+## Run Artifacts
+
+Each run has:
+
+- `extracted.txt`
+- `brief.json`
+- `stages/01-requirements-*`
+- `stages/02-architecture-*`
+- `stages/03-workflow-builder-*`
+- `stages/05-validation-*`
+- optional `stages/04-debugger-*`
+- `deployment.json`
+- report in `reports`
+- generated workflow in `outbox`
+
+## Operational Notes
+
+- Codex CLI is the default provider.
+- The watcher can run manually or be installed as a Windows login task.
+- n8n deployment is optional and controlled by `deploy_to_n8n`.
+- Generated run artifacts are ignored by git because they may contain client data.
